@@ -387,4 +387,60 @@ Test:
 
 Free job APIs cover only part of the market. Match scores are prioritization estimates, not guarantees. JARVIS prepares drafts; you submit applications yourself.
 
-Do not start Stage 6.
+## Stage 6: Interview Coach
+
+Stage 6 adds local interview sessions and scores, questions tailored to your profile or tracked jobs, coding drills, progress reports, study plans, and the Interview Coach panel.
+
+```text
+backend/app/
+├── agent.py                    # interviewer-mode system prompt while a session is active
+├── coach.py                    # sessions, scoring, progress, drills, plans and code tasks
+├── db.py                       # local interview tables in data/jarvis.db
+├── interview_sandbox.py        # Linux bubblewrap runner with time/memory limits
+├── main.py                     # Stage 6 REST endpoints
+├── questions.py                # validated question and feedback JSON
+└── tools.py                    # registered interview tools
+frontend/src/
+├── App.jsx                     # Interview Coach, coding and progress panels
+└── styles.css
+backend/.env.example
+backend/requirements.txt
+```
+
+Set `COACH_MODEL` in `backend/.env`. With `AI_PROVIDER=claude`, also set `ANTHROPIC_API_KEY`; relevant resume, job, and answer text is sent to Anthropic for coaching. With `AI_PROVIDER=ollama`, set `COACH_MODEL` to an installed local Ollama model to keep those model requests on this computer.
+
+```bash
+# Terminal 1
+cd /workspaces/Elliot/backend
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+# Terminal 2
+cd /workspaces/Elliot/frontend
+npm ci
+npm run dev
+```
+
+The interview tables share the ignored local SQLite database under `backend/data/`. The code runner executes Python only when Linux bubblewrap isolation is available; otherwise it refuses execution and returns review-only feedback. It disables networking and exposes a temporary work directory, with process time and memory limits. This is a safety measure, not a guarantee.
+
+Key endpoints:
+
+```text
+POST   /interviews
+GET    /interviews/active
+GET    /interviews/progress
+POST   /interviews/{id}/answer
+POST   /interviews/{id}/next
+POST   /interviews/{id}/end
+POST   /interviews/questions
+POST   /interviews/coding
+POST   /interviews/coding/{id}/run
+POST   /interviews/study-plan
+POST   /interviews/study-plan/{id}/confirm
+GET    /interviews/prep/{job_id}
+DELETE /interviews/{id}
+DELETE /interviews?confirm=true
+```
+
+Scores are AI practice estimates, not predictions of real interview results. Review the factuality of all generated suggestions. Research results include source links and should be verified before an interview.

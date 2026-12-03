@@ -158,6 +158,61 @@ def init_db() -> None:
                 FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
             )
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS interview_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL, role TEXT NOT NULL, job_id INTEGER,
+                difficulty TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+                started_at TEXT NOT NULL, ended_at TEXT, overall_score REAL, summary TEXT NOT NULL DEFAULT '',
+                num_questions INTEGER NOT NULL DEFAULT 5, source TEXT NOT NULL DEFAULT 'profile',
+                topic TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE SET NULL
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS interview_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL,
+                question TEXT NOT NULL, question_type TEXT NOT NULL, my_answer TEXT NOT NULL DEFAULT '',
+                score REAL, feedback TEXT NOT NULL DEFAULT '{}', model_answer TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL, is_follow_up INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY(session_id) REFERENCES interview_sessions(id) ON DELETE CASCADE
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS skill_progress (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, skill TEXT NOT NULL, category TEXT NOT NULL,
+                score REAL NOT NULL, session_id INTEGER NOT NULL, created_at TEXT NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES interview_sessions(id) ON DELETE CASCADE
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS coding_problems (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, difficulty TEXT NOT NULL,
+                prompt TEXT NOT NULL, examples TEXT NOT NULL, constraints TEXT NOT NULL, tests TEXT NOT NULL,
+                hints TEXT NOT NULL, solution TEXT NOT NULL, created_at TEXT NOT NULL
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS study_plans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER, interview_date TEXT NOT NULL,
+                plan TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+                FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE SET NULL
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS quick_drills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, prompt TEXT NOT NULL,
+                answer_key TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '{}',
+                started_at TEXT NOT NULL, deadline TEXT, answer TEXT NOT NULL DEFAULT '',
+                score REAL, feedback TEXT NOT NULL DEFAULT '{}', completed_at TEXT
+            )
+        """)
+        turn_columns = {row[1] for row in connection.execute("PRAGMA table_info(interview_turns)").fetchall()}
+        if "is_follow_up" not in turn_columns:
+            connection.execute("ALTER TABLE interview_turns ADD COLUMN is_follow_up INTEGER NOT NULL DEFAULT 0")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_interview_sessions_status ON interview_sessions(status, started_at DESC)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_interview_turns_session ON interview_turns(session_id, id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_skill_progress_created ON skill_progress(created_at, category, skill)")
         connection.commit()
 
 

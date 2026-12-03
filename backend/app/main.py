@@ -31,12 +31,13 @@ from .profile import get_profile, update_profile, profile_prefill_memories
 from .job_hunter import application_stats, fetch_jobs_manual, start_job_scheduler, stop_job_scheduler, tracker_csv
 from .matcher import scam_flags, score_job
 from .resume import application_answers, export_text_draft, generate_tailored_resume, write_cover_letter, extract_resume_text
+from . import coach as interview_coach
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("elliot")
 IST = ZoneInfo("Asia/Kolkata")
 
-app = FastAPI(title="Elliot Stage 5", version="0.5.0")
+app = FastAPI(title="Elliot Stage 6 Interview Coach", version="0.6.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -640,6 +641,238 @@ async def export_job_draft(draft_id: int, file_format: str) -> FileResponse:
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return FileResponse(output, filename=output.name)
+
+
+class InterviewStart(BaseModel):
+    type: str
+    role: str = Field(min_length=1, max_length=200)
+    job_id: int | None = None
+    difficulty: Literal["easy", "medium", "hard"] = "medium"
+    num_questions: int = Field(default=5, ge=1, le=30)
+    mode: Literal["feedback_each", "realistic"] = "feedback_each"
+    source: str = "profile"
+    topic: str = ""
+
+
+class InterviewAnswer(BaseModel):
+    answer: str = Field(min_length=1, max_length=12000)
+
+
+class InterviewQuestionsRequest(BaseModel):
+    source: dict
+
+
+class StudyPlanRequest(BaseModel):
+    interview_date: str
+    job_id: int | None = None
+
+
+class CodingProblemRequest(BaseModel):
+    topic: str = Field(min_length=1, max_length=100)
+    difficulty: Literal["easy", "medium", "hard"] = "easy"
+
+
+class CodeSubmission(BaseModel):
+    code: str = Field(min_length=1, max_length=40000)
+
+
+class QuickDrillStart(BaseModel):
+    type: str
+    job_id: int | None = None
+
+
+class QuickDrillAnswer(BaseModel):
+    answer: str = Field(min_length=1, max_length=12000)
+
+
+@app.post("/interviews")
+async def interview_start(payload: InterviewStart) -> dict:
+    try:
+        return await interview_coach.start_interview(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/interviews/active")
+async def interviews_active() -> dict:
+    return interview_coach.list_active_sessions()
+
+
+@app.get("/interviews/progress")
+async def interviews_progress() -> dict:
+    return interview_coach.get_progress()
+
+
+@app.post("/interviews/questions")
+async def interviews_questions(payload: InterviewQuestionsRequest) -> dict:
+    try:
+        return await interview_coach.generate_questions(payload.source)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/interviews/drills")
+async def quick_drill_start(payload: QuickDrillStart) -> dict:
+    try:
+        return await interview_coach.start_quick_drill(payload.type, payload.job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/interviews/drills/{drill_id}/answer")
+async def quick_drill_answer(drill_id: int, payload: QuickDrillAnswer) -> dict:
+    try:
+        return await interview_coach.submit_quick_drill(drill_id, payload.answer)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/interviews/{session_id}/answer")
+async def interview_submit_answer(session_id: int, payload: InterviewAnswer) -> dict:
+    try:
+        return await interview_coach.submit_answer(session_id, payload.answer)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/interviews/{session_id}/next")
+async def interview_next(session_id: int) -> dict:
+    try:
+        return await interview_coach.next_question(session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/interviews/{session_id}/skip")
+async def interview_skip(session_id: int) -> dict:
+    try:
+        result = interview_coach.skip_question(session_id)
+        next_result = await interview_coach.next_question(session_id)
+        return result | next_result
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/interviews/{session_id}/hint")
+async def interview_hint(session_id: int) -> dict:
+    try:
+        return await interview_coach.hint_for_question(session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/interviews/{session_id}/end")
+async def interview_end(session_id: int) -> dict:
+    try:
+        return await interview_coach.end_interview(session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/interviews/{session_id}/feedback")
+async def interview_feedback(session_id: int) -> dict:
+    try:
+        return interview_coach.get_feedback(session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/interviews/{session_id}/practice-again")
+async def interview_practice_again(session_id: int) -> dict:
+    try:
+        return interview_coach.practice_again(session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/interviews/{session_id}")
+async def interview_get(session_id: int) -> dict:
+    try:
+        return interview_coach.get_session(session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/interviews/{session_id}")
+async def interview_delete(session_id: int) -> dict:
+    try:
+        return interview_coach.delete_interview_data(session_id=session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/interviews")
+async def interviews_delete_all(confirm: bool = Query(False)) -> dict:
+    try:
+        return interview_coach.delete_interview_data(confirm=confirm)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/interviews/study-plan")
+async def interview_study_plan(payload: StudyPlanRequest) -> dict:
+    try:
+        return interview_coach.create_study_plan(payload.interview_date, payload.job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/interviews/study-plan/{plan_id}/confirm")
+async def interview_study_plan_confirm(plan_id: int) -> dict:
+    try:
+        return interview_coach.confirm_study_plan(plan_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/interviews/coding")
+async def coding_start(payload: CodingProblemRequest) -> dict:
+    try:
+        return interview_coach.start_coding_problem(payload.topic, payload.difficulty)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/interviews/coding/{problem_id}/run")
+async def coding_run(problem_id: int, payload: CodeSubmission) -> dict:
+    try:
+        return await interview_coach.run_code(problem_id, payload.code)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/interviews/coding/{problem_id}/hint")
+async def coding_hint(problem_id: int, level: Literal["nudge", "bigger_hint", "approach", "solution"] = "nudge") -> dict:
+    try:
+        return interview_coach.coding_hint(problem_id, level)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/interviews/prep/{job_id}")
+async def interview_prep(job_id: int) -> dict:
+    try:
+        return await interview_coach.prep_for_interview(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/application-stats")
