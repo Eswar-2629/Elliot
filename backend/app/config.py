@@ -31,6 +31,14 @@ NEWS_POLL_INTERVAL_SECONDS = int(os.getenv("NEWS_POLL_INTERVAL_SECONDS", "60"))
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
 CORS_ORIGINS = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if origin.strip()]
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip().lower()
+if WHISPER_MODEL not in {"tiny", "base", "small"}:
+    raise ValueError("WHISPER_MODEL must be tiny, base, or small")
+WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "en").strip().lower()
+if WHISPER_LANGUAGE in {"", "auto", "detect"}:
+    WHISPER_LANGUAGE = None
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu").strip().lower()
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8").strip().lower()
 
 SYSTEM_PROMPT = """You are Elliot, a personal AI assistant.
 Be concise, calm, technically accurate, and proactive.

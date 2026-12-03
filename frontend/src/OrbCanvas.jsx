@@ -1,4 +1,4 @@
-export default function OrbCanvas({ state, isPaused, onPreviewListening }) {
+export default function OrbCanvas({ state, isPaused }) {
   return (
     <section className={`orb-console ${isPaused ? "is-paused" : ""}`} aria-label="Elliot system orb">
       <div className={`orb-visual orb-${state.mode}`} role="img" aria-label={`System state: ${state.label}`}>
@@ -22,10 +22,6 @@ export default function OrbCanvas({ state, isPaused, onPreviewListening }) {
         <p className="eyebrow">CORE INTERFACE</p>
         <p className={`orb-state orb-state-${state.mode}`} role="status" aria-live="polite">{state.label}</p>
         <p className="orb-detail">{state.detail}</p>
-        <button className="orb-preview" type="button" onClick={onPreviewListening}>
-          Preview listening state
-        </button>
-        <small>MIC INPUT NOT CONNECTED - PREVIEW ONLY</small>
       </div>
     </section>
   );

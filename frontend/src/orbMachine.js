@@ -42,11 +42,20 @@ export function orbStateReducer(state, event) {
       };
     case "REPLY_RECEIVED":
       return {
-        mode: "speaking",
+        mode: "idle",
         label: "RESPONSE READY",
-        detail: "Text reply received - voice output is not connected",
+        detail: "Reply received",
         eventId,
       };
+    case "SPEECH_STARTED":
+      return {
+        mode: "speaking",
+        label: "SPEAKING",
+        detail: "Voice response in progress",
+        eventId,
+      };
+    case "SPEECH_ENDED":
+      return { ...initialOrbState, eventId };
     case "REQUEST_FAILED":
       return { mode: "error", label: "REQUEST ERROR", detail: "The request could not be completed", eventId };
     case "REMINDER_DUE":
@@ -60,6 +69,22 @@ export function orbStateReducer(state, event) {
         detail: "Microphone input is not connected",
         eventId,
       };
+    case "MICROPHONE_ACTIVE":
+      return {
+        mode: "listening",
+        label: "MICROPHONE ACTIVE",
+        detail: "Recording audio for local transcription",
+        eventId,
+      };
+    case "VOICE_TRANSCRIBING":
+      return {
+        mode: "thinking",
+        label: "TRANSCRIBING",
+        detail: "Recognizing speech locally",
+        eventId,
+      };
+    case "VOICE_COMPLETE":
+      return { ...initialOrbState, eventId };
     default:
       return state;
   }

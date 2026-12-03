@@ -95,9 +95,13 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL,
                 role TEXT NOT NULL CHECK(role IN ('user', 'assistant')), content TEXT NOT NULL,
-                created_at TEXT NOT NULL, FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                created_at TEXT NOT NULL, tool_calls TEXT NOT NULL DEFAULT '[]',
+                FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             )
         """)
+        messages_columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)").fetchall()}
+        if "tool_calls" not in messages_columns:
+            connection.execute("ALTER TABLE messages ADD COLUMN tool_calls TEXT NOT NULL DEFAULT '[]'")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id)")
         connection.execute("""
             CREATE TABLE IF NOT EXISTS memories (

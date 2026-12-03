@@ -1,8 +1,9 @@
 import asyncio
 import json
 import logging
+import re
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -21,6 +22,7 @@ from .config import (
     OLLAMA_BASE_URL,
     OLLAMA_MODEL,
     SYSTEM_PROMPT,
+    WHISPER_LANGUAGE,
 )
 from .db import DATA_DIR, get_connection, init_db, ist_now_text
 from .news_engine import clients, start_news_engine, stop_news_engine
@@ -32,10 +34,12 @@ from .job_hunter import application_stats, fetch_jobs_manual, start_job_schedule
 from .matcher import scam_flags, score_job
 from .resume import application_answers, export_text_draft, generate_tailored_resume, write_cover_letter, extract_resume_text
 from . import coach as interview_coach
+from .voice.stt import transcribe_audio
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("elliot")
 IST = ZoneInfo("Asia/Kolkata")
+MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024
 
 app = FastAPI(title="Elliot Stage 6 Interview Coach", version="0.6.0")
 app.add_middleware(
@@ -62,6 +66,7 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     reply: str
     conversation_id: int | None = None
+    tools_used: list[str] = Field(default_factory=list)
 
 
 @app.on_event("startup")
@@ -134,9 +139,10 @@ async def process_chat(request: ChatRequest) -> ChatResponse:
 
     try:
         if AI_PROVIDER == "claude":
-            reply = await run_claude_agent(history, message)
+            reply, tools_used = await run_claude_agent(history, message)
         elif AI_PROVIDER == "ollama":
             reply = await chat_with_ollama(history)
+            tools_used = []
         else:
             raise HTTPException(status_code=500, detail=f"Unsupported AI_PROVIDER: '{AI_PROVIDER}'. Use 'claude' or 'ollama'.")
     except HTTPException:
@@ -147,8 +153,10 @@ async def process_chat(request: ChatRequest) -> ChatResponse:
 
     now = ist_now_text()
     with get_connection() as connection:
-        connection.execute("INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, 'assistant', ?, ?)",
-                           (conversation_id, reply, now))
+        connection.execute(
+            "INSERT INTO messages (conversation_id, role, content, created_at, tool_calls) VALUES (?, 'assistant', ?, ?, ?)",
+            (conversation_id, reply, now, json.dumps(tools_used)),
+        )
         connection.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
         user_count = connection.execute("SELECT COUNT(*) FROM messages WHERE conversation_id=? AND role='user'", (conversation_id,)).fetchone()[0]
     if user_count == 1:
@@ -156,7 +164,7 @@ async def process_chat(request: ChatRequest) -> ChatResponse:
     asyncio.create_task(summarize_conversation(conversation_id))
     if MEMORY_LEARNING:
         asyncio.create_task(extract_memories(message, reply))
-    return ChatResponse(reply=reply, conversation_id=conversation_id)
+    return ChatResponse(reply=reply, conversation_id=conversation_id, tools_used=tools_used)
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -183,6 +191,62 @@ async def due_reminders() -> dict:
     return {"reminders": reminders}
 
 
+@app.get("/reminders/today")
+@app.get("/api/reminders/today")
+async def today_reminders() -> dict:
+    today = datetime.now(IST).date()
+    tomorrow = today + timedelta(days=1)
+    with get_connection() as connection:
+        rows = connection.execute(
+            "SELECT id, text, due_at, done, notified FROM reminders "
+            "WHERE due_at >= ? AND due_at < ? ORDER BY due_at ASC, id ASC",
+            (today.strftime("%Y-%m-%d"), tomorrow.strftime("%Y-%m-%d")),
+        ).fetchall()
+    reminders = [
+        dict(row) | {"done": bool(row["done"]), "notified": bool(row["notified"])}
+        for row in rows
+    ]
+    return {"date": today.isoformat(), "reminders": reminders}
+
+
+@app.patch("/reminders/{reminder_id}/complete")
+@app.patch("/api/reminders/{reminder_id}/complete")
+async def mark_reminder_complete(reminder_id: int) -> dict:
+    with get_connection() as connection:
+        cursor = connection.execute(
+            "UPDATE reminders SET done = 1 WHERE id = ?",
+            (reminder_id,),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Reminder not found")
+        row = connection.execute(
+            "SELECT id, text, due_at, done, notified FROM reminders WHERE id = ?",
+            (reminder_id,),
+        ).fetchone()
+    return dict(row) | {"done": bool(row["done"]), "notified": bool(row["notified"])}
+
+
+@app.post("/reminders/{reminder_id}/snooze")
+@app.post("/api/reminders/{reminder_id}/snooze")
+async def snooze_reminder(reminder_id: int) -> dict:
+    snoozed_until = (datetime.now(IST) + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M")
+    with get_connection() as connection:
+        cursor = connection.execute(
+            "UPDATE reminders SET due_at = ?, notified = 0 WHERE id = ? AND done = 0",
+            (snoozed_until, reminder_id),
+        )
+        if cursor.rowcount == 0:
+            exists = connection.execute("SELECT id FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+            if not exists:
+                raise HTTPException(status_code=404, detail="Reminder not found")
+            raise HTTPException(status_code=409, detail="Completed reminders cannot be snoozed")
+        row = connection.execute(
+            "SELECT id, text, due_at, done, notified FROM reminders WHERE id = ?",
+            (reminder_id,),
+        ).fetchone()
+    return dict(row) | {"done": bool(row["done"]), "notified": bool(row["notified"])}
+
+
 class NewsSettings(BaseModel):
     topics: list[str] = Field(default_factory=list)
     min_importance: int = Field(default=4, ge=1, le=5)
@@ -200,6 +264,85 @@ async def news_websocket(websocket: WebSocket) -> None:
         clients.discard(websocket)
     except Exception:
         clients.discard(websocket)
+
+
+@app.websocket("/ws/voice")
+@app.websocket("/api/ws/voice")
+async def voice_websocket(websocket: WebSocket) -> None:
+    await websocket.accept()
+    audio_chunks = []
+    audio_bytes = 0
+    recording = False
+    language = WHISPER_LANGUAGE
+
+    while True:
+        message = await websocket.receive()
+        if message["type"] == "websocket.disconnect":
+            return
+
+        chunk = message.get("bytes")
+        if chunk is not None:
+            if not recording:
+                await websocket.send_json({"type": "error", "message": "Start a recording before sending audio."})
+                continue
+            audio_bytes += len(chunk)
+            if audio_bytes > MAX_VOICE_AUDIO_BYTES:
+                audio_chunks.clear()
+                audio_bytes = 0
+                recording = False
+                await websocket.send_json({
+                    "type": "error",
+                    "message": "Recording is too large. Keep voice clips under 25 MB.",
+                })
+                continue
+            audio_chunks.append(chunk)
+            continue
+
+        text = message.get("text")
+        if text is None:
+            continue
+        try:
+            control = json.loads(text)
+        except json.JSONDecodeError:
+            await websocket.send_json({"type": "error", "message": "Invalid voice control message."})
+            continue
+
+        if control.get("type") == "start":
+            requested_language = str(control.get("language") or "auto").strip().lower()
+            if requested_language in {"auto", "detect"}:
+                language = None
+            elif re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})?", requested_language):
+                language = requested_language
+            else:
+                await websocket.send_json({"type": "error", "message": "Use a language code such as en, hi, ta, or auto."})
+                continue
+            audio_chunks.clear()
+            audio_bytes = 0
+            recording = True
+            await websocket.send_json({"type": "ready"})
+        elif control.get("type") == "stop":
+            if not recording:
+                await websocket.send_json({"type": "error", "message": "There is no active recording."})
+                continue
+            recording = False
+            if not audio_chunks:
+                await websocket.send_json({"type": "error", "message": "No audio was captured. Check your microphone and try again."})
+                continue
+            try:
+                result = await asyncio.to_thread(transcribe_audio, b"".join(audio_chunks), language)
+            except (RuntimeError, ValueError) as exc:
+                await websocket.send_json({"type": "error", "message": str(exc)})
+                continue
+            except Exception:
+                logger.exception("Local voice transcription failed")
+                await websocket.send_json({"type": "error", "message": "Local transcription failed. Check the backend logs for details."})
+                continue
+            finally:
+                audio_chunks.clear()
+                audio_bytes = 0
+            await websocket.send_json({"type": "transcript", **result})
+        else:
+            await websocket.send_json({"type": "error", "message": "Unknown voice control message."})
 
 
 @app.get("/news/latest")
@@ -278,8 +421,13 @@ async def get_conversation(conversation_id: int) -> dict:
         conversation = connection.execute("SELECT * FROM conversations WHERE id=?", (conversation_id,)).fetchone()
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
-        rows = connection.execute("SELECT id, role, content, created_at FROM messages WHERE conversation_id=? ORDER BY id ASC", (conversation_id,)).fetchall()
-    return {"conversation": dict(conversation), "messages": [dict(row) for row in rows]}
+        rows = connection.execute("SELECT id, role, content, created_at, tool_calls FROM messages WHERE conversation_id=? ORDER BY id ASC", (conversation_id,)).fetchall()
+    messages = []
+    for row in rows:
+        message = dict(row)
+        message["tools_used"] = json.loads(message.pop("tool_calls") or "[]")
+        messages.append(message)
+    return {"conversation": dict(conversation), "messages": messages}
 
 
 @app.delete("/conversations/{conversation_id}")

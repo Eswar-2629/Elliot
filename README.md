@@ -168,6 +168,8 @@ curl -X POST http://localhost:8000/chat \
 
 The frontend polls `/api/reminders/due` every 30 seconds. Due reminders are marked notified after one delivery.
 
+Chat responses include a `tools_used` list for successful Claude tool calls. Conversation history preserves that list for assistant messages; Ollama replies return an empty list.
+
 ### Stage 2 Check
 
 Confirm the chat works, web and page-reading tools return real URLs, reminders use IST `YYYY-MM-DD HH:MM`, notes can be found and only deleted after confirmation, and the health endpoint reports the configured model.
@@ -444,3 +446,45 @@ DELETE /interviews?confirm=true
 ```
 
 Scores are AI practice estimates, not predictions of real interview results. Review the factuality of all generated suggestions. Research results include source links and should be verified before an interview.
+
+## Stage 7 HUD: Phase D
+
+The HUD shows live news from `/api/news/latest` and `/ws/news`, with category/topic filtering and alert highlighting. Reminder controls use:
+
+```text
+GET   /api/reminders/today
+PATCH /api/reminders/{id}/complete
+POST  /api/reminders/{id}/snooze
+```
+
+Snooze moves an active reminder ten minutes later. System status uses `/api/health` and the live news socket. Poll timestamps, job-fetch timestamps, and AI usage are shown as unavailable because the backend does not expose those values.
+
+## Stage 8 Part A: Voice input (step a)
+
+The microphone button records only after you click it. Auto-stop mode uses local browser audio-level detection after speech and stops after `VITE_VOICE_SILENCE_MS`; Push-to-talk records while held. The browser streams the clip to the configured backend at `/ws/voice`. The backend decodes and transcribes in memory with faster-whisper; it does not persist or log raw audio. By default, the Vite development proxy sends HTTP and WebSocket requests to the local backend, so the browser uses the same origin. If you set `VITE_API_URL` to a direct backend URL instead, configure that backend's `CORS_ORIGINS` for the frontend origin. The transcript is shown for review and is never sent as a chat command automatically. Choose a language code such as `en`, `hi`, `ta`, or `auto`.
+
+Install the local transcription dependency and run as usual:
+
+```bash
+cd /workspaces/Elliot/backend
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+# In a second terminal
+cd /workspaces/Elliot/frontend
+npm ci
+npm run dev
+```
+
+Vite listens on `0.0.0.0:5173` and proxies API/WebSocket routes to `127.0.0.1:8000`. Set `API_PROXY_TARGET` when the backend is at a different address. Keep `VITE_API_URL` empty to use this proxy; use an absolute URL only when you have configured backend CORS accordingly.
+
+Set `WHISPER_MODEL=tiny`, `base`, or `small` and `WHISPER_LANGUAGE=en` in `backend/.env`; set `VITE_VOICE_LANGUAGE=en`, `VITE_VOICE_SILENCE_MS=1200`, and `VITE_VOICE_VAD_THRESHOLD=0.02` in `frontend/.env` as needed. `auto` asks Whisper to detect the language. On first transcription, faster-whisper downloads the selected model from Hugging Face and caches it locally; microphone audio is sent only to the configured backend host.
+
+Model trade-offs are hardware dependent; this workspace does not report the user's CPU/RAM, so actual speed cannot be claimed here. Approximate working memory is typically under 1 GB for tiny, around 1–2 GB for base, and around 2–4 GB for small, with additional process overhead. Tiny is fastest but less accurate; small is generally more accurate but slower and more memory intensive. CPU speed, audio quality, language and accent affect latency and recognition. Use headphones or check the OS microphone input meter; the browser will ask for microphone permission. A denied permission produces an in-app error.
+
+### Step (b): spoken replies with interruption
+
+Enable **Voice on** in the conversation toolbar to speak new assistant replies using the browser/operating-system speech engine. It does not add a backend endpoint or send TTS audio through Elliot's backend. Available voices and whether a voice runs locally or uses a browser/OS service depend on the device; check the selected system voice's privacy behavior. Voice output is off by default and the preference is saved in this browser.
+
+Interrupt playback with **Stop speech**, `Escape`, by starting a microphone recording, by sending another chat message, or by switching conversations. Playback also stops when the tab is hidden. Replies are spoken in bounded chunks; fenced code blocks and bare URLs are omitted from speech. If the browser does not support speech synthesis, the control is disabled. Wake-word listening, automatic chat submission, and interview voice mode are not included in this step.

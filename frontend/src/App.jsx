@@ -1,18 +1,43 @@
 import { useEffect, useReducer, useRef, useState } from "react";
 import OrbCanvas from "./OrbCanvas.jsx";
+import ConversationMessage from "./ConversationMessage.jsx";
+import NewsPanel, { NewsTicker } from "./NewsPanel.jsx";
+import ReminderPanel from "./ReminderPanel.jsx";
+import SystemStatusPanel from "./SystemStatusPanel.jsx";
+import VoiceCapture from "./VoiceCapture.jsx";
+import useSpeechOutput from "./useSpeechOutput.js";
+import { API_URL, websocketUrl } from "./api.js";
 import { initialOrbState, orbEventDuration, orbStateReducer } from "./orbMachine.js";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
 const HUD_ENABLED = import.meta.env.VITE_STAGE7_HUD !== "false";
 
 export default function App() {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
+  const [voiceLanguage, setVoiceLanguage] = useState(import.meta.env.VITE_VOICE_LANGUAGE || "en");
+  const [voiceTranscript, setVoiceTranscript] = useState(null);
   const [status, setStatus] = useState(null);
   const [orbState, dispatchOrb] = useReducer(orbStateReducer, initialOrbState);
   const [documentVisible, setDocumentVisible] = useState(() => document.visibilityState !== "hidden");
   const [loading, setLoading] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [conversations, setConversations] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
   const [articles, setArticles] = useState([]);
+  const [newsCategory, setNewsCategory] = useState("");
+  const [newsTopic, setNewsTopic] = useState("");
+  const [newsLoading, setNewsLoading] = useState(true);
+  const [newsError, setNewsError] = useState("");
+  const [alertTopics, setAlertTopics] = useState([]);
+  const [websocketStatus, setWebsocketStatus] = useState("connecting");
+  const [newArticleIds, setNewArticleIds] = useState(() => new Set());
+  const [reminders, setReminders] = useState([]);
+  const [remindersLoading, setRemindersLoading] = useState(true);
+  const [reminderError, setReminderError] = useState("");
+  const [clockNow, setClockNow] = useState(Date.now());
+  const [systemErrors, setSystemErrors] = useState([]);
+  const [toast, setToast] = useState(null);
   const [memories, setMemories] = useState([]);
   const [memoryLearning, setMemoryLearning] = useState(true);
   const [showMemory, setShowMemory] = useState(false);
@@ -43,9 +68,21 @@ export default function App() {
   const [prepResults, setPrepResults] = useState(null);
   const [studyDate, setStudyDate] = useState("");
   const [studyPlan, setStudyPlan] = useState(null);
+  const {
+    supported: speechSupported,
+    enabled: speechEnabled,
+    speaking,
+    error: speechError,
+    speak: speakReply,
+    stop: stopSpeech,
+    toggle: toggleSpeech,
+  } = useSpeechOutput();
   const endRef = useRef(null);
   const orbEventIdRef = useRef(0);
   const orbResetTimerRef = useRef(null);
+  const toastTimerRef = useRef(null);
+  const newsAnimationTimersRef = useRef(new Map());
+  const newsFiltersRef = useRef({ alertTopics: [] });
 
   function emitOrbEvent(type, details = {}) {
     window.clearTimeout(orbResetTimerRef.current);
@@ -66,27 +103,121 @@ export default function App() {
     return () => document.removeEventListener("visibilitychange", updateVisibility);
   }, []);
 
-  useEffect(() => () => window.clearTimeout(orbResetTimerRef.current), []);
+  useEffect(() => () => {
+    window.clearTimeout(orbResetTimerRef.current);
+    window.clearTimeout(toastTimerRef.current);
+    newsAnimationTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+  }, []);
+
+  function recordSystemError(source, error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const formatted = `${source}: ${detail}`;
+    setSystemErrors((current) => [formatted, ...current.filter((item) => item !== formatted)].slice(0, 5));
+  }
+
+  function clearSystemError(source) {
+    setSystemErrors((current) => current.filter((item) => !item.startsWith(`${source}:`)));
+  }
+
+  function showToast(message) {
+    window.clearTimeout(toastTimerRef.current);
+    setToast({ id: Date.now(), message });
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 8000);
+  }
+
+  function markNewsAsNew(articleId) {
+    if (articleId == null) return;
+    setNewArticleIds((current) => new Set(current).add(articleId));
+    window.clearTimeout(newsAnimationTimersRef.current.get(articleId));
+    const timer = window.setTimeout(() => {
+      setNewArticleIds((current) => {
+        const next = new Set(current);
+        next.delete(articleId);
+        return next;
+      });
+      newsAnimationTimersRef.current.delete(articleId);
+    }, 2400);
+    newsAnimationTimersRef.current.set(articleId, timer);
+  }
+
+  useEffect(() => {
+    newsFiltersRef.current = { alertTopics };
+  }, [alertTopics]);
 
   async function loadStatus() {
     try {
       const response = await fetch(`${API_URL}/api/health`);
       if (!response.ok) throw new Error("Backend is unavailable");
       setStatus(await response.json());
-    } catch {
+      clearSystemError("Backend");
+    } catch (error) {
       setStatus({ status: "offline" });
+      recordSystemError("Backend", error);
     }
   }
 
   async function loadLatestNews() {
+    setNewsLoading(true);
+    setNewsError("");
     try {
-      const response = await fetch(`${API_URL}/api/news/latest?limit=20`);
-      if (response.ok) {
-        const data = await response.json();
-        setArticles(data.articles || []);
-      }
-    } catch {
-      // The WebSocket and next startup load will retry availability.
+      const params = new URLSearchParams({ limit: "50" });
+      const response = await fetch(`${API_URL}/api/news/latest?${params}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not load stored news");
+      setArticles(data.articles || []);
+      clearSystemError("News");
+    } catch (error) {
+      setNewsError(error.message);
+      recordSystemError("News", error);
+    } finally {
+      setNewsLoading(false);
+    }
+  }
+
+  async function loadNewsSettings() {
+    try {
+      const response = await fetch(`${API_URL}/api/news/settings`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not load news alert settings");
+      setAlertTopics(Array.isArray(data.topics) ? data.topics : []);
+    } catch (error) {
+      recordSystemError("News settings", error);
+    }
+  }
+
+  async function loadTodayReminders() {
+    setRemindersLoading(true);
+    setReminderError("");
+    try {
+      const response = await fetch(`${API_URL}/api/reminders/today`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not load today's reminders");
+      setReminders(data.reminders || []);
+      clearSystemError("Reminders");
+    } catch (error) {
+      setReminderError(error.message);
+      recordSystemError("Reminders", error);
+    } finally {
+      setRemindersLoading(false);
+    }
+  }
+
+  async function updateReminder(reminderId, action) {
+    setReminderError("");
+    try {
+      const path = action === "complete"
+        ? `/api/reminders/${reminderId}/complete`
+        : `/api/reminders/${reminderId}/snooze`;
+      const response = await fetch(`${API_URL}${path}`, {
+        method: action === "complete" ? "PATCH" : "POST",
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not update reminder");
+      showToast(action === "complete" ? "Reminder marked complete." : "Reminder snoozed for 10 minutes.");
+      await loadTodayReminders();
+    } catch (error) {
+      setReminderError(error.message);
+      recordSystemError("Reminders", error);
     }
   }
 
@@ -122,6 +253,58 @@ export default function App() {
       const response = await fetch(`${API_URL}/interviews/progress`);
       if (response.ok) setProgress(await response.json());
     } catch {}
+  }
+
+  async function loadConversationHistory() {
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const response = await fetch(`${API_URL}/conversations`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not load conversation history");
+      setConversations(data.conversations || []);
+    } catch (error) {
+      setHistoryError(error.message);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
+  async function openConversation(id) {
+    stopSpeech();
+    setHistoryError("");
+    try {
+      const response = await fetch(`${API_URL}/conversations/${id}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not open conversation");
+      setConversationId(data.conversation.id);
+      setMessages((data.messages || []).map((message) => ({
+        id: message.id,
+        role: message.role,
+        content: message.content,
+        tools: message.tools_used || [],
+      })));
+      setHistoryOpen(false);
+    } catch (error) {
+      setHistoryError(error.message);
+    }
+  }
+
+  async function startNewConversation() {
+    stopSpeech();
+    setHistoryError("");
+    try {
+      const response = await fetch(`${API_URL}/conversations`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not start a new conversation");
+      setConversationId(data.id);
+      setMessages([]);
+      setHistoryOpen(false);
+      setConversations((current) => [data, ...current.filter((item) => item.id !== data.id)]);
+      document.getElementById("command")?.focus();
+    } catch (error) {
+      setHistoryError(error.message);
+    }
   }
 
   async function loadActiveInterview() {
@@ -373,33 +556,96 @@ export default function App() {
 
   useEffect(() => {
     loadStatus();
-    loadLatestNews();
     loadMemories();
     loadJobs();
     loadProfile();
     loadInterviewProgress();
     loadActiveInterview();
+    const timer = window.setInterval(loadStatus, 30000);
+    return () => window.clearInterval(timer);
+  }, []);
 
-    const wsUrl = `${API_URL.replace(/^http/, "ws")}/ws/news`;
-    const socket = new WebSocket(wsUrl);
-    socket.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-      if (data.type === "news") {
-        if (data.article.alerted) {
-          emitOrbEvent("NEWS_ALERT", { detail: data.article.title || "Important news arrived" });
+  useEffect(() => {
+    loadLatestNews();
+    loadNewsSettings();
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let socket;
+    let reconnectTimer;
+    let attempts = 0;
+    const wsUrl = websocketUrl("/ws/news");
+
+    function connect() {
+      if (disposed) return;
+      setWebsocketStatus(attempts ? "reconnecting" : "connecting");
+      socket = new WebSocket(wsUrl);
+      socket.onopen = () => {
+        attempts = 0;
+        setWebsocketStatus("connected");
+        clearSystemError("News socket");
+        loadLatestNews();
+      };
+      socket.onmessage = (event) => {
+        let data;
+        try {
+          data = JSON.parse(event.data);
+        } catch (error) {
+          recordSystemError("News socket", error);
+          return;
         }
-        setArticles((current) => [data.article, ...current.filter((item) => item.id !== data.article.id)].slice(0, 20));
+        if (data.type !== "news" || !data.article || typeof data.article !== "object") return;
+        const { alertTopics: topics = [] } = newsFiltersRef.current;
+        const article = data.article;
+        const haystack = [
+          article.title,
+          article.summary,
+          ...(Array.isArray(article.topics) ? article.topics : []),
+        ].join(" ").toLocaleLowerCase();
+        setArticles((current) => [article, ...current.filter((item) => item.id !== article.id)].slice(0, 50));
+        markNewsAsNew(article.id);
+        const isAlert = Boolean(article.alerted)
+          || topics.some((item) => item && haystack.includes(item.toLocaleLowerCase()));
+        if (isAlert) {
+          emitOrbEvent("NEWS_ALERT", { detail: article.title || "Important news arrived" });
+          showToast(`News alert: ${article.title || "An alert topic matched."}`);
+        }
+      };
+      socket.onerror = () => {
+        setWebsocketStatus("reconnecting");
+        recordSystemError("News socket", "Connection failed; retrying.");
+        socket.close();
+      };
+      socket.onclose = () => {
+        if (disposed) return;
+        setWebsocketStatus("reconnecting");
+        const delay = Math.min(30000, 1000 * (2 ** Math.min(attempts, 5)));
+        attempts += 1;
+        reconnectTimer = window.setTimeout(connect, delay);
       }
-    };
+    }
 
-    return () => socket.close();
+    connect();
+    return () => {
+      disposed = true;
+      window.clearTimeout(reconnectTimer);
+      socket?.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    loadTodayReminders();
+    const timer = window.setInterval(loadTodayReminders, 60000);
+    return () => window.clearInterval(timer);
   }, []);
 
   async function pollDueReminders() {
     try {
       const response = await fetch(`${API_URL}/api/reminders/due`);
-      if (!response.ok) return;
+      if (!response.ok) throw new Error("Could not check due reminders");
       const data = await response.json();
+      clearSystemError("Reminders");
       if (data.reminders?.length) {
         const detail = data.reminders.length === 1
           ? data.reminders[0].text
@@ -409,15 +655,22 @@ export default function App() {
           .map((reminder) => `${reminder.text} (${reminder.due_at})`)
           .join("\n");
         setMessages((current) => [...current, { role: "assistant", content: `Reminder:\n${notice}` }]);
+        showToast(data.reminders.length === 1 ? `Reminder due: ${data.reminders[0].text}` : `${data.reminders.length} reminders are due.`);
+        loadTodayReminders();
       }
-    } catch {
-      // Reminder polling will retry on the next interval.
+    } catch (error) {
+      recordSystemError("Reminders", error);
     }
   }
 
   useEffect(() => {
     pollDueReminders();
     const timer = window.setInterval(pollDueReminders, 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -441,8 +694,8 @@ export default function App() {
     const content = input.trim();
     if (!content || loading) return;
 
-    const nextMessages = [...messages, { role: "user", content }];
-    setMessages(nextMessages);
+    stopSpeech();
+    setMessages((current) => [...current, { role: "user", content }]);
     setInput("");
     setLoading(true);
     emitOrbEvent("REQUEST_STARTED");
@@ -456,17 +709,36 @@ export default function App() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Request failed");
       setConversationId(data.conversation_id || conversationId);
-      setMessages([...nextMessages, { role: "assistant", content: data.reply }]);
+      setMessages((current) => [...current, {
+        role: "assistant",
+        content: data.reply,
+        tools: Array.isArray(data.tools_used) ? data.tools_used : undefined,
+      }]);
       emitOrbEvent("REPLY_RECEIVED");
+      if (speechEnabled) {
+        speakReply(data.reply, voiceLanguage, (speechState) => {
+          if (speechState === "started") emitOrbEvent("SPEECH_STARTED");
+          if (speechState === "ended" || speechState === "interrupted") emitOrbEvent("SPEECH_ENDED");
+          if (speechState === "error") emitOrbEvent("REQUEST_FAILED");
+        });
+      }
       loadMemories();
     } catch (error) {
-      setMessages([...nextMessages, { role: "assistant", content: `Elliot error: ${error.message}` }]);
+      setMessages((current) => [...current, {
+        role: "assistant",
+        type: "error",
+        content: `Elliot error: ${error.message}`,
+      }]);
       emitOrbEvent("REQUEST_FAILED");
     } finally {
       setLoading(false);
       loadStatus();
     }
   }
+
+  useEffect(() => {
+    if (speechError) showToast(`Voice output: ${speechError}`);
+  }, [speechError]);
 
   return (
     <main className={`shell ${HUD_ENABLED ? "hud-theme" : "legacy-theme"} ${documentVisible ? "" : "document-hidden"}`}>
@@ -488,13 +760,13 @@ export default function App() {
         </div>
       </header>
 
-      <div className="news-ticker" aria-label="Latest news ticker">
-        {articles.length ? articles.slice(0, 8).map((article) => (
-          <a key={article.id} href={article.url} target="_blank" rel="noreferrer">
-            <strong>{article.source}</strong> {article.title}
-          </a>
-        )) : <span>Waiting for RSS news articles...</span>}
-      </div>
+      <NewsTicker
+        articles={articles}
+        category={newsCategory}
+        topic={newsTopic}
+        loading={newsLoading}
+        newArticleIds={newArticleIds}
+      />
 
       <div className="stage-layout">
       <nav className="hud-rail" aria-label="Quick access">
@@ -502,36 +774,125 @@ export default function App() {
           <p className="eyebrow">QUICK ACCESS</p>
           <span>CONTROL DECK</span>
         </div>
-        <button className="rail-link" onClick={() => document.getElementById("command")?.focus()}>
-          <span className="rail-index">01</span><span>Chat</span>
-        </button>
-        <button className={`rail-link ${activeJobPanel === "jobs" ? "is-active" : ""}`} aria-pressed={activeJobPanel === "jobs"} onClick={() => setActiveJobPanel((current) => current === "jobs" ? null : "jobs")}>
-          <span className="rail-index">02</span><span>Jobs</span>
-        </button>
-        <button className={`rail-link ${activeJobPanel === "tracker" ? "is-active" : ""}`} aria-pressed={activeJobPanel === "tracker"} onClick={() => setActiveJobPanel((current) => current === "tracker" ? null : "tracker")}>
-          <span className="rail-index">03</span><span>Tracker</span>
-        </button>
-        <button className={`rail-link ${activeJobPanel === "profile" ? "is-active" : ""}`} aria-pressed={activeJobPanel === "profile"} onClick={() => setActiveJobPanel((current) => current === "profile" ? null : "profile")}>
-          <span className="rail-index">04</span><span>Profile</span>
-        </button>
-        <button className={`rail-link ${showMemory ? "is-active" : ""}`} aria-pressed={showMemory} onClick={() => setShowMemory((visible) => !visible)}>
-          <span className="rail-index">05</span><span>Memory</span>
-        </button>
-        <button className={`rail-link ${coachVisible ? "is-active" : ""}`} aria-pressed={coachVisible} onClick={() => { setCoachVisible((visible) => !visible); loadInterviewProgress(); }}>
-          <span className="rail-index">06</span><span>Interview</span>
-        </button>
+        <div className="rail-links">
+          <button className="rail-link" onClick={() => document.getElementById("command")?.focus()}>
+            <span className="rail-index">01</span><span>Chat</span>
+          </button>
+          <button className={`rail-link ${activeJobPanel === "jobs" ? "is-active" : ""}`} aria-pressed={activeJobPanel === "jobs"} onClick={() => setActiveJobPanel((current) => current === "jobs" ? null : "jobs")}>
+            <span className="rail-index">02</span><span>Jobs</span>
+          </button>
+          <button className={`rail-link ${activeJobPanel === "tracker" ? "is-active" : ""}`} aria-pressed={activeJobPanel === "tracker"} onClick={() => setActiveJobPanel((current) => current === "tracker" ? null : "tracker")}>
+            <span className="rail-index">03</span><span>Tracker</span>
+          </button>
+          <button className={`rail-link ${activeJobPanel === "profile" ? "is-active" : ""}`} aria-pressed={activeJobPanel === "profile"} onClick={() => setActiveJobPanel((current) => current === "profile" ? null : "profile")}>
+            <span className="rail-index">04</span><span>Profile</span>
+          </button>
+          <button className={`rail-link ${showMemory ? "is-active" : ""}`} aria-pressed={showMemory} onClick={() => setShowMemory((visible) => !visible)}>
+            <span className="rail-index">05</span><span>Memory</span>
+          </button>
+          <button className={`rail-link ${coachVisible ? "is-active" : ""}`} aria-pressed={coachVisible} onClick={() => { setCoachVisible((visible) => !visible); loadInterviewProgress(); }}>
+            <span className="rail-index">06</span><span>Interview</span>
+          </button>
+        </div>
         <div className={`rail-status ${status?.status === "ok" ? "online" : "offline"}`} role="status">
           <span className="status-dot" />
           <span><strong>CORE LINK</strong><small>{status?.status === "ok" ? "CONNECTED" : status ? "OFFLINE" : "CHECKING"}</small></span>
         </div>
+        <div className="rail-clock" aria-label="Current time in India Standard Time">
+          <span>LOCAL TIME · IST</span>
+          <time>{new Date(clockNow).toLocaleTimeString("en-IN", {
+            timeZone: "Asia/Kolkata",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          })}</time>
+        </div>
+        <ReminderPanel
+          reminders={reminders}
+          now={clockNow}
+          loading={remindersLoading}
+          error={reminderError}
+          onComplete={(id) => updateReminder(id, "complete")}
+          onSnooze={(id) => updateReminder(id, "snooze")}
+          onRetry={loadTodayReminders}
+        />
+        <SystemStatusPanel
+          status={status}
+          websocketStatus={websocketStatus}
+          errors={systemErrors}
+          onClearErrors={() => setSystemErrors([])}
+        />
       </nav>
       <section className="chat-panel" aria-label="Chat with Elliot">
         <OrbCanvas
           state={orbState}
           isPaused={!documentVisible}
-          onPreviewListening={() => emitOrbEvent("LISTENING_PREVIEW")}
         />
-        <div className="messages">
+        <div className="conversation-toolbar">
+          <div className="conversation-actions">
+            <button type="button" onClick={startNewConversation}>New chat</button>
+            <button
+              type="button"
+              aria-expanded={historyOpen}
+              aria-controls="conversation-history"
+              onClick={() => {
+                const nextOpen = !historyOpen;
+                setHistoryOpen(nextOpen);
+                if (nextOpen) loadConversationHistory();
+              }}
+            >
+              History
+            </button>
+            <button
+              type="button"
+              className="voice-output-toggle"
+              aria-pressed={speechEnabled}
+              disabled={!speechSupported}
+              title={speechSupported
+                ? "Automatically speak new replies using a browser/OS voice. Press Escape or start the mic to interrupt."
+                : "Speech output is not supported by this browser."}
+              onClick={toggleSpeech}
+            >
+              {speechSupported ? `Voice ${speechEnabled ? "on" : "off"}` : "Voice N/A"}
+            </button>
+            {speaking && (
+              <button type="button" className="voice-output-stop" onClick={stopSpeech}>
+                Stop speech
+              </button>
+            )}
+            <span className="sr-only" role="status" aria-live="polite">
+              {speaking ? "Elliot is speaking. Press Escape or start the microphone to interrupt." : ""}
+            </span>
+          </div>
+          <span>{conversationId ? `SESSION ${conversationId}` : "NEW SESSION"}</span>
+        </div>
+        {historyOpen && (
+          <aside className="conversation-drawer" id="conversation-history" aria-label="Conversation history">
+            <div className="conversation-drawer-heading">
+              <h2>Conversation history</h2>
+              <button type="button" onClick={() => setHistoryOpen(false)} aria-label="Close conversation history">Close</button>
+            </div>
+            {historyLoading && <p role="status">Loading conversations…</p>}
+            {historyError && <p className="conversation-history-error" role="alert">{historyError}</p>}
+            {!historyLoading && !historyError && conversations.length === 0 && (
+              <p className="conversation-history-empty">No saved conversations yet.</p>
+            )}
+            <div className="conversation-history-list">
+              {conversations.map((conversation) => (
+                <button
+                  type="button"
+                  className={conversation.id === conversationId ? "is-current" : ""}
+                  key={conversation.id}
+                  onClick={() => openConversation(conversation.id)}
+                >
+                  <strong>{conversation.title || "Untitled conversation"}</strong>
+                  <small>{conversation.updated_at || conversation.created_at || ""}</small>
+                </button>
+              ))}
+            </div>
+          </aside>
+        )}
+        <div className="messages" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions text">
           {messages.length === 0 && (
             <div className="welcome">
               <span className="signal">J</span>
@@ -539,10 +900,7 @@ export default function App() {
             </div>
           )}
           {messages.map((message, index) => (
-            <article key={index} className={`message ${message.role}`}>
-              <span className="message-label">{message.role === "user" ? "YOU" : "ELLIOT"}</span>
-              <p>{message.content}</p>
-            </article>
+            <ConversationMessage key={message.id ?? `${message.role}-${index}`} message={message} />
           ))}
           {loading && <div className="loading">Elliot is thinking<span>.</span><span>.</span><span>.</span></div>}
           <div ref={endRef} />
@@ -550,34 +908,78 @@ export default function App() {
 
         <form className="command-bar" onSubmit={sendMessage}>
           <label htmlFor="command" className="sr-only">Command</label>
-          <input
+          <textarea
             id="command"
             value={input}
             onChange={(event) => setInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && (event.ctrlKey || event.metaKey || !event.shiftKey)) {
+                event.preventDefault();
+                if (!loading && input.trim()) event.currentTarget.form.requestSubmit();
+              }
+            }}
             placeholder="Ask Elliot..."
             maxLength={10000}
             autoComplete="off"
+            rows={1}
+          />
+          <VoiceCapture
+            language={voiceLanguage}
+            onLanguageChange={setVoiceLanguage}
+            onTranscript={(result) => {
+              setVoiceTranscript(result);
+            }}
+            onVoiceState={(voiceState) => {
+              if (voiceState === "requesting" || voiceState === "listening") stopSpeech();
+              if (voiceState === "listening") emitOrbEvent("MICROPHONE_ACTIVE");
+              if (voiceState === "transcribing") emitOrbEvent("VOICE_TRANSCRIBING");
+              if (voiceState === "idle") emitOrbEvent("VOICE_COMPLETE");
+              if (voiceState === "error") emitOrbEvent("REQUEST_FAILED");
+            }}
           />
           <button type="submit" disabled={loading || !input.trim()} aria-label="Send message">Send</button>
+          <small className="command-hint">Enter to send · Shift+Enter for a new line · Ctrl/⌘+Enter to send</small>
         </form>
+        {voiceTranscript && (
+          <div className="voice-transcript" aria-live="polite">
+            <div>
+              <strong>Transcript ready to review · {voiceTranscript.language || "language unavailable"}</strong>
+              <p>{voiceTranscript.text}</p>
+              <small>Recorded {voiceTranscript.duration_seconds}s · Local transcription {voiceTranscript.processing_ms}ms</small>
+            </div>
+            <button type="button" onClick={() => {
+              setInput(voiceTranscript.text);
+              setVoiceTranscript(null);
+              document.getElementById("command")?.focus();
+            }}>Use transcript</button>
+            <button type="button" onClick={() => setVoiceTranscript(null)} aria-label="Discard transcript">Discard</button>
+          </div>
+        )}
       </section>
-      <aside className="news-panel" aria-label="Latest news">
-        <div className="panel-heading"><span>LATEST NEWS</span><small>IST</small></div>
-        <div className="news-list">
-          {articles.map((article) => {
-            const time = article.published_at ? new Date(article.published_at).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" }) : "--:--";
-            return (
-              <article className={`news-item ${article.alerted ? "alerted" : ""}`} key={article.id}>
-                <div className="news-meta"><strong>{article.source}</strong><span>{time}</span></div>
-                <a href={article.url} target="_blank" rel="noreferrer">{article.title}</a>
-                {article.summary && <p>{article.summary}</p>}
-              </article>
-            );
-          })}
-          {!articles.length && <p className="news-empty">No stored articles yet.</p>}
-        </div>
-      </aside>
+      <NewsPanel
+        articles={articles}
+        category={newsCategory}
+        topic={newsTopic}
+        onCategoryChange={setNewsCategory}
+        onTopicChange={setNewsTopic}
+        onApplyFilters={loadLatestNews}
+        onRetry={loadLatestNews}
+        loading={newsLoading}
+        error={newsError}
+        websocketStatus={websocketStatus}
+        alertTopics={alertTopics}
+        newArticleIds={newArticleIds}
+      />
       </div>
+      {toast && (
+        <div className="hud-toast" key={toast.id} role="alert" aria-live="assertive">
+          <span>{toast.message}</span>
+          <button type="button" onClick={() => {
+            window.clearTimeout(toastTimerRef.current);
+            setToast(null);
+          }} aria-label="Dismiss alert">×</button>
+        </div>
+      )}
       {coachVisible && (
         <section className="coach-panel" aria-label="Interview Coach">
           <div className="coach-heading">
